@@ -7,7 +7,9 @@ import { supabase } from './supabaseClient.js'
 // del cliente: son unos cientos de filas en años de uso, y así el historial
 // no necesita una consulta por mes.
 
-const COLUMNS = 'id, kind, description, amount, category, start_month, recurring, end_month, fortnight, sort_order, created_at'
+const COLUMNS_BASE = 'id, kind, description, amount, category, start_month, recurring, end_month, fortnight, sort_order, created_at'
+const COLUMNS_FULL = `${COLUMNS_BASE}, done_months`
+const LOCAL_DONE_KEY = 'flashlab-finance-done-months'
 
 const FIELD_TO_COLUMN = {
   kind: 'kind',
@@ -19,6 +21,42 @@ const FIELD_TO_COLUMN = {
   endMonth: 'end_month',
   fortnight: 'fortnight',
   sortOrder: 'sort_order',
+  doneMonths: 'done_months',
+}
+
+let doneColumnAvailable = null
+
+function isMissingDoneColumnError(error) {
+  if (!error) return false
+  const code = String(error.code ?? '')
+  const msg = `${error.message ?? ''} ${error.details ?? ''} ${error.hint ?? ''}`.toLowerCase()
+  return code === '42703' || code === 'PGRST204' || msg.includes('done_months')
+}
+
+function readLocalDoneMap() {
+  try {
+    const raw = globalThis.localStorage?.getItem(LOCAL_DONE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeLocalDoneMap(map) {
+  try {
+    if (Object.keys(map).length === 0) {
+      globalThis.localStorage?.removeItem(LOCAL_DONE_KEY)
+    } else {
+      globalThis.localStorage?.setItem(LOCAL_DONE_KEY, JSON.stringify(map))
+    }
+  } catch {}
+}
+
+function withLocalDone(entry, localMap) {
+  if (!Object.hasOwn(localMap, entry.id)) return entry
+  return { ...entry, doneMonths: Array.isArray(localMap[entry.id]) ? localMap[entry.id] : [] }
 }
 
 async function currentUserId() {
@@ -40,6 +78,7 @@ const fromRow = (row) => ({
   endMonth: row.end_month,
   fortnight: row.fortnight ?? null,
   sortOrder: row.sort_order ?? null,
+  doneMonths: Array.isArray(row.done_months) ? row.done_months : [],
   createdAt: row.created_at,
 })
 
@@ -48,45 +87,142 @@ const fromRow = (row) => ({
 function toRow(fields) {
   const row = {}
   for (const [key, column] of Object.entries(FIELD_TO_COLUMN)) {
-    if (key in fields) row[column] = key === 'category' ? fields.category || null : fields[key]
+    if (!(key in fields)) continue
+    if (key === 'category') row[column] = fields.category || null
+    else if (key === 'doneMonths') row[column] = Array.isArray(fields.doneMonths) ? fields.doneMonths : []
+    else row[column] = fields[key]
   }
   return row
+}
+
+function omitDoneMonths(fields) {
+  const { doneMonths: _ignored, ...rest } = fields
+  return rest
 }
 
 export const supabaseFinanceStore = {
   async list() {
     const userId = await currentUserId()
-    const { data, error } = await supabase
+    const full = await supabase
       .from('finance_entries')
-      .select(COLUMNS)
+      .select(COLUMNS_FULL)
       .eq('user_id', userId)
       .order('created_at', { ascending: true })
-    if (error) throw error
-    return data.map(fromRow)
+    if (full.error && isMissingDoneColumnError(full.error)) {
+      doneColumnAvailable = false
+      const base = await supabase
+        .from('finance_entries')
+        .select(COLUMNS_BASE)
+        .eq('user_id', userId)
+        .order('created_at', { ascending: true })
+      if (base.error) throw base.error
+      const localMap = readLocalDoneMap()
+      return base.data.map((row) => withLocalDone(fromRow(row), localMap))
+    }
+    if (full.error) throw full.error
+    doneColumnAvailable = true
+    const entries = full.data.map(fromRow)
+    const localMap = readLocalDoneMap()
+    const pendingIds = Object.keys(localMap)
+    if (pendingIds.length === 0) return entries
+    // si había marcas guardadas en localStorage antes de correr 0031, las subimos
+    const entryIds = new Set(entries.map((entry) => entry.id))
+    let allSynced = true
+    const synced = await Promise.all(
+      entries.map(async (entry) => {
+        if (!Object.hasOwn(localMap, entry.id)) return entry
+        const doneMonths = Array.isArray(localMap[entry.id]) ? localMap[entry.id] : []
+        const { data, error } = await supabase
+          .from('finance_entries')
+          .update({ done_months: doneMonths, updated_at: new Date().toISOString() })
+          .eq('id', entry.id)
+          .select(COLUMNS_FULL)
+          .single()
+        if (error) {
+          allSynced = false
+          return { ...entry, doneMonths }
+        }
+        return fromRow(data)
+      })
+    )
+    if (allSynced) {
+      writeLocalDoneMap({})
+    } else {
+      const nextMap = {}
+      for (const id of pendingIds) {
+        if (entryIds.has(id)) nextMap[id] = localMap[id]
+      }
+      writeLocalDoneMap(nextMap)
+    }
+    return synced
   },
   async create(fields) {
     const userId = await currentUserId()
-    const { data, error } = await supabase
+    if (doneColumnAvailable !== false) {
+      const full = await supabase
+        .from('finance_entries')
+        .insert({ ...toRow(fields), user_id: userId })
+        .select(COLUMNS_FULL)
+        .single()
+      if (!full.error) {
+        doneColumnAvailable = true
+        return fromRow(full.data)
+      }
+      if (!isMissingDoneColumnError(full.error)) throw full.error
+      doneColumnAvailable = false
+    }
+    const base = await supabase
       .from('finance_entries')
-      .insert({ ...toRow(fields), user_id: userId })
-      .select(COLUMNS)
+      .insert({ ...toRow(omitDoneMonths(fields)), user_id: userId })
+      .select(COLUMNS_BASE)
       .single()
-    if (error) throw error
-    return fromRow(data)
+    if (base.error) throw base.error
+    const created = fromRow(base.data)
+    if (Array.isArray(fields.doneMonths) && fields.doneMonths.length > 0) {
+      const localMap = readLocalDoneMap()
+      localMap[created.id] = fields.doneMonths
+      writeLocalDoneMap(localMap)
+      return { ...created, doneMonths: fields.doneMonths }
+    }
+    return created
   },
   async update(id, fields) {
-    const { data, error } = await supabase
+    if (doneColumnAvailable !== false) {
+      const full = await supabase
+        .from('finance_entries')
+        .update({ ...toRow(fields), updated_at: new Date().toISOString() })
+        .eq('id', id)
+        .select(COLUMNS_FULL)
+        .single()
+      if (!full.error) {
+        doneColumnAvailable = true
+        return fromRow(full.data)
+      }
+      if (!isMissingDoneColumnError(full.error)) throw full.error
+      doneColumnAvailable = false
+    }
+    const localMap = readLocalDoneMap()
+    if ('doneMonths' in fields) {
+      localMap[id] = Array.isArray(fields.doneMonths) ? fields.doneMonths : []
+      writeLocalDoneMap(localMap)
+    }
+    const base = await supabase
       .from('finance_entries')
-      .update({ ...toRow(fields), updated_at: new Date().toISOString() })
+      .update({ ...toRow(omitDoneMonths(fields)), updated_at: new Date().toISOString() })
       .eq('id', id)
-      .select(COLUMNS)
+      .select(COLUMNS_BASE)
       .single()
-    if (error) throw error
-    return fromRow(data)
+    if (base.error) throw base.error
+    return withLocalDone(fromRow(base.data), localMap)
   },
   async remove(id) {
     const { error } = await supabase.from('finance_entries').delete().eq('id', id)
     if (error) throw error
+    const localMap = readLocalDoneMap()
+    if (Object.hasOwn(localMap, id)) {
+      delete localMap[id]
+      writeLocalDoneMap(localMap)
+    }
   },
 }
 
@@ -215,6 +351,18 @@ export function parseAmount(text) {
 // Devuelven { upserted, removedIds } para actualizar el estado local sin
 // volver a traer todo.
 
+// --- cumplido por mes (0031_finance_done_months.sql) ---
+
+export function isEntryDone(entry, month) {
+  return Array.isArray(entry?.doneMonths) && entry.doneMonths.includes(month)
+}
+
+export function toggleDoneMonths(entry, month, done) {
+  const current = Array.isArray(entry?.doneMonths) ? entry.doneMonths : []
+  if (done) return current.includes(month) ? current : [...current, month]
+  return current.filter((m) => m !== month)
+}
+
 const SAME_KEYS = ['kind', 'description', 'amount', 'category', 'recurring', 'endMonth', 'fortnight']
 
 export async function saveEntry(store, original, draft, viewMonth) {
@@ -237,9 +385,16 @@ export async function saveEntry(store, original, draft, viewMonth) {
   if (SAME_KEYS.every((key) => (original[key] ?? null) === (fields[key] ?? null))) {
     return { upserted: [], removedIds: [] }
   }
-  const closed = await store.update(original.id, { endMonth: addMonths(viewMonth, -1) })
+  const prevDone = Array.isArray(original.doneMonths) ? original.doneMonths : []
+  const closedDone = prevDone.filter((m) => m < viewMonth)
+  const openedDone = prevDone.filter((m) => m >= viewMonth)
+  const closedPatch = { endMonth: addMonths(viewMonth, -1) }
+  if (closedDone.length !== prevDone.length) closedPatch.doneMonths = closedDone
+  const closed = await store.update(original.id, closedPatch)
   // hereda el lugar en la lista: para quien mira, sigue siendo la misma fila
-  const opened = await store.create({ ...fields, startMonth: viewMonth, sortOrder: original.sortOrder ?? Date.now() / 1000 })
+  const openedFields = { ...fields, startMonth: viewMonth, sortOrder: original.sortOrder ?? Date.now() / 1000 }
+  if (openedDone.length > 0) openedFields.doneMonths = openedDone
+  const opened = await store.create(openedFields)
   return { upserted: [closed, opened], removedIds: [] }
 }
 

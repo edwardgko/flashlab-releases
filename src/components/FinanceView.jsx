@@ -12,6 +12,7 @@ import {
   defaultFortnight,
   formatMoney,
   formatPlain,
+  isEntryDone,
   monthKey,
   monthLabel,
   monthTotals,
@@ -21,6 +22,7 @@ import {
   reorderUpdates,
   saveEntry,
   supabaseFinanceStore,
+  toggleDoneMonths,
 } from '../lib/finance.js'
 
 const KIND_LABEL = { income: 'Ingreso', expense: 'Gasto' }
@@ -119,7 +121,7 @@ function GripIcon() {
 // shifting: hay un arrastre en curso y esta fila se corre para hacerle
 // lugar. La transición va SOLO entonces: si quedara puesta al soltar, el
 // salto del transform al orden nuevo se animaría y las filas "volarían".
-function EntryRow({ entry, onOpen, handleProps, style, dragging, shifting }) {
+function EntryRow({ entry, checked, onOpen, onToggleDone, handleProps, style, dragging, shifting }) {
   const fixedLabel = entry.recurring
     ? entry.endMonth
       ? `Fijo hasta ${monthLabel(entry.endMonth, { short: true })}`
@@ -153,7 +155,7 @@ function EntryRow({ entry, onOpen, handleProps, style, dragging, shifting }) {
       <button
         type="button"
         onClick={() => onOpen(entry)}
-        className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-lg py-2.5 pl-1 pr-3 text-left hover:bg-gray-50 active:bg-gray-100 dark:hover:bg-white/5 dark:active:bg-white/10"
+        className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-lg py-2.5 pl-1 pr-1.5 text-left hover:bg-gray-50 active:bg-gray-100 dark:hover:bg-white/5 dark:active:bg-white/10"
       >
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm text-gray-800 dark:text-neutral-100">
@@ -165,6 +167,15 @@ function EntryRow({ entry, onOpen, handleProps, style, dragging, shifting }) {
           {formatMoney(entry.amount)}
         </span>
       </button>
+      <label className="flex h-11 shrink-0 cursor-pointer items-center justify-center pl-1.5 pr-3">
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={(event) => onToggleDone(entry, event.target.checked)}
+          aria-label={`Marcar ${entry.description || 'movimiento'} como ${entry.kind === 'income' ? 'cobrado' : 'pagado'}`}
+          className="h-4 w-4 cursor-pointer accent-blue-600"
+        />
+      </label>
     </li>
   )
 }
@@ -200,7 +211,7 @@ function PeriodCard({ period, totals, className = '' }) {
 
 // arrastrar la manija reordena (ver useSortableList, compartido con la
 // tabla de las bases de datos)
-function EntryList({ entries, onOpen, onReorder }) {
+function EntryList({ entries, month, onOpen, onToggleDone, onReorder }) {
   const sortable = useSortableList({
     count: entries.length,
     onReorder: (from, to) => onReorder(entries[from].id, to),
@@ -211,7 +222,9 @@ function EntryList({ entries, onOpen, onReorder }) {
         <EntryRow
           key={entry.id}
           entry={entry}
+          checked={isEntryDone(entry, month)}
           onOpen={onOpen}
+          onToggleDone={onToggleDone}
           {...sortable.itemState(index)}
           handleProps={sortable.handleProps(index)}
         />
@@ -224,7 +237,7 @@ function EntryList({ entries, onOpen, onReorder }) {
 // mes completo), cada uno con su subtotal y solo los que tienen algo. El
 // orden manual vale dentro de cada sección: arrastrar no cambia el período
 // (eso se cambia editando el movimiento).
-function PeriodSections({ entries, emptyText, onOpen, onReorder }) {
+function PeriodSections({ entries, month, emptyText, onOpen, onToggleDone, onReorder }) {
   if (entries.length === 0) {
     return <p className="px-3 py-2 text-sm text-gray-400 dark:text-neutral-500">{emptyText}</p>
   }
@@ -249,7 +262,9 @@ function PeriodSections({ entries, emptyText, onOpen, onReorder }) {
             </div>
             <EntryList
               entries={group}
+              month={month}
               onOpen={onOpen}
+              onToggleDone={onToggleDone}
               onReorder={(entryId, toIndex) => onReorder(group, entryId, toIndex)}
             />
           </div>
@@ -583,6 +598,20 @@ export default function FinanceView({ insetLeft = false, store = supabaseFinance
     [store, load]
   )
 
+  const toggleDone = useCallback(
+    async (entry, done) => {
+      const doneMonths = toggleDoneMonths(entry, month, done)
+      setEntries((prev) => prev.map((item) => (item.id === entry.id ? { ...item, doneMonths } : item)))
+      try {
+        await store.update(entry.id, { doneMonths })
+      } catch (err) {
+        console.error('no se pudo guardar el estado:', err)
+        load()
+      }
+    },
+    [store, month, load]
+  )
+
   const all = entries ?? []
   const monthEntries = all.filter((entry) => appliesToMonth(entry, month)).sort(compareOrder)
   const incomes = monthEntries.filter((entry) => entry.kind === 'income')
@@ -755,8 +784,10 @@ export default function FinanceView({ insetLeft = false, store = supabaseFinance
                 <SectionHeader kind="income" total={totals.income} detail={incomes.length > 0 && countLabel(incomes.length)} />
                 <PeriodSections
                   entries={incomes}
+                  month={month}
                   emptyText="Sin ingresos este mes."
                   onOpen={(entry) => setSheet({ entry, kind: entry.kind })}
+                  onToggleDone={toggleDone}
                   onReorder={reorder}
                 />
               </div>
@@ -772,8 +803,10 @@ export default function FinanceView({ insetLeft = false, store = supabaseFinance
                 />
                 <PeriodSections
                   entries={expenses}
+                  month={month}
                   emptyText="Sin gastos este mes."
                   onOpen={(entry) => setSheet({ entry, kind: entry.kind })}
+                  onToggleDone={toggleDone}
                   onReorder={reorder}
                 />
               </div>
